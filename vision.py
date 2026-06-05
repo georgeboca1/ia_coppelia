@@ -19,15 +19,28 @@ import numpy as np
 
 VISION_ALIAS = "/visionSensor"
 CUBE_TOP_Z = 0.10   # cubes are 10 cm tall sitting on z=0, top face at z=0.10
+PLANE_Z = 0.002     # the coloured drop planes sit ~2 mm above the floor
 
 
 # HSV thresholds. OpenCV uses H in [0, 180], S/V in [0, 255].
 # Red wraps around 0/180, so we OR two ranges.
+#
+# Value (brightness) floor is high on purpose: CoppeliaSim shades the
+# cubes' vertical side faces darker than the fully-lit horizontal top
+# face (its way of faking shadow). A pure primary top face renders at
+# V=255, while the shaded sides sit around V~150-180. Without a high V
+# floor the detector finds a second blob on a visible side face and
+# back-projects a phantom cube. Measured split for a green cube was
+# sides V<=156 vs top V=255 -- a clean gap -- so TOP_FACE_V_MIN=200
+# keeps the top, drops the sides, with headroom on both ends. The cubes
+# only ever get a yaw (z) rotation, so the top face stays horizontal and
+# fully lit; this floor is safe across positions.
+TOP_FACE_V_MIN = 200
 HSV_RANGES = {
-    "red":   [((0, 120, 80),   (10, 255, 255)),
-              ((170, 120, 80), (180, 255, 255))],
-    "green": [((40, 80, 60),   (85, 255, 255))],
-    "blue":  [((100, 120, 60), (130, 255, 255))],
+    "red":   [((0, 120, TOP_FACE_V_MIN),   (10, 255, 255)),
+              ((170, 120, TOP_FACE_V_MIN), (180, 255, 255))],
+    "green": [((40, 80, TOP_FACE_V_MIN),   (85, 255, 255))],
+    "blue":  [((100, 120, TOP_FACE_V_MIN), (130, 255, 255))],
 }
 
 
@@ -45,6 +58,16 @@ class Detection:
 # Cubes that are slightly tilted or partially occluded sit at ~1.0-1.2,
 # so 1.3 leaves headroom against false splits.
 CLUSTER_SPLIT_ASPECT = 1.3
+
+# After back-projecting, merge same-color detections whose world XY are
+# closer than this (metres). The spawner keeps cube centres at least
+# MIN_SEP=0.12 m apart, so two *real* same-color cubes can never land
+# inside this radius -- anything that does is an over-split of one cube's
+# top face (e.g. a frame-edge-clipped or perspective-foreshortened top
+# whose wedge shape tricks the aspect-ratio cluster split). Merging them
+# collapses the phantom back into one blob at the face centroid. Half of
+# MIN_SEP gives a clean margin below the real-cube spacing.
+MERGE_WORLD_DIST_M = 0.06
 
 
 def _split_contour_centroids(contour) -> list[tuple[int, int]]:
@@ -77,10 +100,37 @@ def _split_contour_centroids(contour) -> list[tuple[int, int]]:
     ]
 
 
+def _merge_nearby(dets: list["Detection"]) -> list["Detection"]:
+    """Collapse same-color detections that sit within MERGE_WORLD_DIST_M
+    of each other in world XY into a single detection at their
+    area-weighted centroid (summed area). Real cubes are >=MIN_SEP apart
+    so this only ever merges an over-split of one cube's top face."""
+    merged: list[Detection] = []
+    for d in dets:
+        for i, m in enumerate(merged):
+            if m.color != d.color:
+                continue
+            if math.hypot(m.world_xy[0] - d.world_xy[0],
+                          m.world_xy[1] - d.world_xy[1]) <= MERGE_WORLD_DIST_M:
+                wa, wb = m.area_px, d.area_px
+                tot = wa + wb
+                merged[i] = Detection(
+                    color=m.color,
+                    pixel_uv=((m.pixel_uv[0] * wa + d.pixel_uv[0] * wb) // tot,
+                              (m.pixel_uv[1] * wa + d.pixel_uv[1] * wb) // tot),
+                    world_xy=((m.world_xy[0] * wa + d.world_xy[0] * wb) / tot,
+                              (m.world_xy[1] * wa + d.world_xy[1] * wb) / tot),
+                    area_px=tot)
+                break
+        else:
+            merged.append(d)
+    return merged
+
+
 class Vision:
-    def __init__(self, sim):
+    def __init__(self, sim, alias: str = VISION_ALIAS):
         self.sim = sim
-        self.handle = sim.getObject(VISION_ALIAS)
+        self.handle = sim.getObject(alias)
         res = sim.getVisionSensorResolution(self.handle)
         self.width, self.height = int(res[0]), int(res[1])
         self.fov = float(sim.getObjectFloatParam(
@@ -184,6 +234,47 @@ class Vision:
                     out.append(Detection(color=color, pixel_uv=(u, v),
                                          world_xy=(wx, wy),
                                          area_px=per_cube_area))
+        return _merge_nearby(out)
+
+    def detect_planes(self, plane_z: float = PLANE_Z, min_area: int = 2500,
+                      bgr: np.ndarray | None = None) -> list[Detection]:
+        """Return the single largest blob per colour, back-projected to the
+        floor -- meant for finding the big solid coloured drop planes.
+
+        Unlike `detect_colors`, this does NOT split clusters or merge: a
+        plane is one large square, so we just take each colour's largest
+        contour and its moment centroid. Use a higher `min_area` than the
+        cube detector so partial/oblique glances are ignored; the caller
+        keeps the largest area seen across a sweep (most fully in view)."""
+        if bgr is None:
+            bgr = self.capture_bgr()
+        hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+        out: list[Detection] = []
+        for color, ranges in HSV_RANGES.items():
+            mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
+            for lo, hi in ranges:
+                mask |= cv2.inRange(hsv, np.array(lo), np.array(hi))
+            mask = cv2.morphologyEx(
+                mask, cv2.MORPH_OPEN,
+                cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5)))
+            contours, _ = cv2.findContours(
+                mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            best = None
+            best_area = 0.0
+            for c in contours:
+                a = cv2.contourArea(c)
+                if a > best_area:
+                    best_area, best = a, c
+            if best is None or best_area < min_area:
+                continue
+            M = cv2.moments(best)
+            if M["m00"] == 0:
+                continue
+            u = M["m10"] / M["m00"]
+            v = M["m01"] / M["m00"]
+            wx, wy = self.pixel_to_world(u, v, plane_z)
+            out.append(Detection(color=color, pixel_uv=(int(u), int(v)),
+                                 world_xy=(wx, wy), area_px=int(best_area)))
         return out
 
     def annotate(self, bgr: np.ndarray, detections: list[Detection]) -> np.ndarray:

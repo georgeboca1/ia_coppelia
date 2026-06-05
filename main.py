@@ -1,9 +1,9 @@
 """Pick-and-place orchestrator.
 
 Strategy:
-  1. Enumerate every cube in the scene (by alias). Map alias prefix to
-     its actual visual colour (cube names lie in this scene: BlueCube[*]
-     are green, GreenCube[*] are blue).
+  1. Enumerate every cube in the scene (all aliased "Cube" now) and
+     classify each by its actual material colour read from the shape
+     (sim.getShapeColor), since the alias no longer encodes colour.
   2. Sort cubes by distance from the robot base (nearest first).
   3. For each cube:
        a. Re-read its current position (collisions during prior picks
@@ -39,12 +39,10 @@ from robot import Robot, Pose, HOVER_Z, SCAN_Z
 from vision import Vision, CUBE_TOP_Z
 
 
-# Cube names in this scene are misleading — sort by actual visual colour.
-ALIAS_PREFIX_TO_COLOR = {
-    "RedCube":   "red",
-    "BlueCube":  "green",   # named "Blue", rendered green
-    "GreenCube": "blue",    # named "Green", rendered blue
-}
+# Every cube is now aliased "Cube" (the old colour-named aliases were
+# misleading and have been removed), so colour is read from the shape's
+# material RGB at runtime instead of being inferred from the name.
+CUBE_ALIAS = "Cube"
 
 COLOR_TO_PLANE = {
     "red":   "/RedCubesLocation",
@@ -52,26 +50,35 @@ COLOR_TO_PLANE = {
     "blue":  "/BlueCubesLocation",
 }
 
+# Pure-primary RGB used both to paint a cube at spawn and (via the
+# dominant channel) to read its colour back in cube_color().
+COLOR_RGB = {
+    "red":   [1.0, 0.0, 0.0],
+    "green": [0.0, 1.0, 0.0],
+    "blue":  [0.0, 0.0, 1.0],
+}
+
 BASE_XY = (-0.27, 0.05)
-# Horizontal reach budget for the pick pose (target z = PICK_Z = 0.135 m).
-# The IRB 140's published 810 mm reach is spherical from joint 2, which sits
-# ~352 mm above the base. At PICK_Z the joint-2-to-tip vertical leg is
-# ~217 mm, so the horizontal reach there is sqrt(0.810^2 - 0.217^2) = 781 mm.
-# Subtract ~60 mm so the IK can keep the wrist facing straight down without
-# saturating -- when it saturates the pad jitters between near-equivalent
-# joint configurations ("chicken head") and the suction never attaches.
-REACH_M = 0.72
+# Horizontal reach budget for the pick pose, measured empirically (see
+# reach_test.py). The pure base-to-cube-CENTER geometry predicts ~781 mm,
+# but the suction pad catches the cube near the EDGE of its top face, so
+# the effective reach runs ~12 cm further: a sweep along -X attached
+# reliably out to r_true = 0.900 m and first missed at 0.910 m. We sit a
+# ~30 mm guard below that last reliable attach to absorb run-to-run
+# variation near full extension. Back off toward 0.85 if edge-grabs at
+# max stretch start nudging neighbouring cubes in a cluttered scene.
+REACH_M = 0.87
 SAVE_VISION_FRAMES = True
 
 
 # Random spawn area in front of the robot. With BASE_XY=(-0.27, 0.05),
 # the worst-case corner is (-1.0, +0.30) / (-1.0, -0.20), both at
-# sqrt(0.73^2 + 0.25^2) = 810 mm from base -- outside the pick-pose reach.
-# Cubes that spawn beyond REACH_M get filtered as unreachable; shrink
-# x_min toward -0.93 if you want every spawn to be pickable.
+# sqrt(0.73^2 + 0.25^2) = 810 mm from base. With REACH_M = 0.87 the whole
+# area is now within reach, so spawns no longer get filtered as
+# unreachable; widen x_min past -1.05 only if you want to test the limit.
 SPAWN_AREA = {
-    "x_min": -0.85, "x_max": -1,
-    "y_min": -0.20, "y_max": +0.30,
+    "x_min": -1.1, "x_max": -0.6,
+    "y_min": -0.2, "y_max": +0.30,
     "z": 0.05,
 }
 MIN_SEP = 0.12        # min center-to-center distance between cubes (cube is 10cm)
@@ -80,18 +87,32 @@ SPAWN_COUNT_MIN = 4
 SPAWN_COUNT_MAX = 13
 
 
+def set_cube_color(sim, h: int, color: str) -> None:
+    """Paint a cube one of the three primaries on the ambient/diffuse
+    component (the channel cube_color() reads back)."""
+    sim.setShapeColor(h, None, sim.colorcomponent_ambient_diffuse,
+                      COLOR_RGB[color])
+
+
+def cube_color(sim, h: int) -> str:
+    """Classify a cube by its actual material colour. The cubes use pure
+    primaries ([1,0,0]/[0,1,0]/[0,0,1]) carried on the ambient/diffuse
+    component, so the dominant RGB channel is an unambiguous label."""
+    rgb = sim.getShapeColor(h, None, sim.colorcomponent_ambient_diffuse)[1]
+    return ("red", "green", "blue")[max(range(3), key=lambda i: rgb[i])]
+
+
 def gather_cubes(sim) -> list[tuple[int, str, str]]:
     """Return [(handle, alias, actual_color), ...] for every cube object
-    that exists in the scene (regardless of where it currently is)."""
+    that exists in the scene (regardless of where it currently is).
+
+    Cubes are all aliased "Cube"; colour is read from the shape itself."""
     out = []
-    for prefix, color in ALIAS_PREFIX_TO_COLOR.items():
-        for i in range(30):
-            alias = f"/{prefix}[{i}]"
-            try:
-                h = sim.getObject(alias)
-            except Exception:
-                break
-            out.append((h, alias, color))
+    for h in sim.getObjectsInTree(sim.handle_scene, sim.object_shape_type, 0):
+        if sim.getObjectAlias(h) != CUBE_ALIAS:
+            continue
+        alias = sim.getObjectAlias(h, 2)  # unique path, e.g. "/Cube[3]"
+        out.append((h, alias, cube_color(sim, h)))
     return out
 
 
@@ -114,7 +135,10 @@ def spawn_cubes_randomly(sim, seed: int | None = None) \
 
     placed: list[tuple[int, str, str, tuple[float, float, float]]] = []
     max_tries = 300
-    for h, alias, color in chosen:
+    for h, alias, _ in chosen:
+        # the cubes carry no inherent colour any more — assign one at random
+        color = random.choice(list(COLOR_RGB))
+        set_cube_color(sim, h, color)
         for _ in range(max_tries):
             x = random.uniform(SPAWN_AREA["x_min"], SPAWN_AREA["x_max"])
             y = random.uniform(SPAWN_AREA["y_min"], SPAWN_AREA["y_max"])
@@ -148,10 +172,11 @@ def spawn_cubes_randomly(sim, seed: int | None = None) \
     return placed
 
 
-# Drop bases chosen by hand per color: each is inside both the plane
-# bounds (50x50 cm centered at the plane's world XY) and the IRB 140's
-# reach disc (~80 cm from BASE_XY). With a +/- 7 cm 3x3 scatter, all
-# nine slots remain inside both regions.
+# Drop bases chosen by hand per color, biased toward the base-side of
+# each plane so the reachable slots come first. The green/blue planes sit
+# off in -Y/+Y, so their FAR 3x3 corners reach ~0.88 m -- at the very edge
+# of the arm's reach. plane_drop_xy() therefore fills slots nearest-base
+# first (see there); the far corners only get used in unusually large runs.
 # Plane centers: red (0.30, 0.025), green (0.30, -0.525), blue (0.30, +0.55)
 DROP_BASE = {
     "red":   (0.30, 0.025),   # plane center, well within reach
@@ -159,16 +184,33 @@ DROP_BASE = {
     "blue":  (0.25, +0.45),
 }
 
+# 3x3 scatter offsets. Spacing 0.11 m >= the 10 cm cube width so a freshly
+# placed cube can't shove its neighbour off the plane.
+_DROP_SLOT_OFFSETS = [((c - 1) * 0.11, (r - 1) * 0.11)
+                      for r in range(3) for c in range(3)]
 
-def plane_drop_xy(sim, color: str, placed_count: int) -> tuple[float, float]:
-    """Drop XY on the colour's plane, scattered in a 3x3 grid so cubes
-    sit side-by-side without colliding. Spacing >= cube width (10cm)
-    so a freshly-placed cube can't shove its neighbour off the plane."""
-    bx, by = DROP_BASE[color]
-    slot = placed_count % 9
-    row, col = divmod(slot, 3)
-    ox = (col - 1) * 0.11
-    oy = (row - 1) * 0.11
+
+def plane_drop_xy(sim, color: str, placed_count: int,
+                  centers: dict[str, tuple[float, float]] | None = None) \
+        -> tuple[float, float]:
+    """Drop XY on the colour's plane, scattered in a 3x3 grid so cubes sit
+    side-by-side without colliding.
+
+    `centers` is an optional {color: (x, y)} map of plane centres found by
+    vision (see main_vision.scan_planes); when given it overrides the
+    hard-coded DROP_BASE so placement follows wherever the planes actually
+    are.
+
+    Slots are visited CENTRE-FIRST: the centre slot, then the four edges,
+    then the corners. This keeps cubes clustered around the plane centre
+    (so they don't spill off the inner edge of a plane that sits close to
+    the robot, like the red one) and matches the "drop near centre" rule.
+    It is also reach-friendly: the far corners (worst case ~0.85 m on the
+    green/blue planes, near the arm's stretch limit where the IK can flip)
+    are only used in unusually large runs (> ~5 cubes of one colour)."""
+    bx, by = (centers or DROP_BASE)[color]
+    slots = sorted(_DROP_SLOT_OFFSETS, key=lambda o: math.hypot(o[0], o[1]))
+    ox, oy = slots[placed_count % len(slots)]
     return bx + ox, by + oy
 
 

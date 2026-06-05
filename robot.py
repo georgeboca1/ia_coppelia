@@ -46,6 +46,17 @@ BASE_XY = (-0.27, 0.05)
 TRANSIT_MIN_RADIUS = 0.45   # don't let the arc dip closer than this to the base
 TRANSIT_MAX_RADIUS = 0.75   # don't let it exceed published IRB 140 reach
 TRANSIT_STRAIGHT_DEG = 20.0 # below this angular sweep, a straight line is safe
+RESYNC_RADIUS = 0.55        # mid-reach radius resync() pulls the wrist in to
+
+
+def _quat_mul(a: list[float], b: list[float]) -> list[float]:
+    """Hamilton product of two [x, y, z, w] quaternions (a applied after b)."""
+    ax, ay, az, aw = a
+    bx, by, bz, bw = b
+    return [aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw,
+            aw * bw - ax * bx - ay * by - az * bz]
 
 
 @dataclass
@@ -68,6 +79,23 @@ class Robot:
         self.loop_dummy = sim.getObject(SUCTION_LOOP_DUMMY)
         # capture the "down" orientation that the scene already provides.
         self._down_quat = sim.getObjectQuaternion(self.target, -1)
+        # anchor pose for the plane-finding base-rotation scan: the idle
+        # "standard" arm configuration the scene starts in. The link-mounted
+        # plane camera is only calibrated in this configuration, so the scan
+        # rotates rigidly about this pose (see rigid_base_rotate).
+        self._scan_home_pos = sim.getObjectPosition(self.target, -1)
+        # Global movement-speed multiplier (1.0 = nominal). The GUI speed
+        # slider writes this live. It scales the gross travel motions and
+        # the (safe) upward lifts; the delicate pick/place DESCENTS stay at
+        # their fixed slow rate regardless, so a fast setting can't shove a
+        # neighbour on the way down or drop a cube hard on the plane.
+        self.speed_scale = 1.0
+
+    def _scaled(self, n: int) -> int:
+        """Scale a waypoint count by the current speed (more speed -> fewer
+        waypoints -> bigger per-step jumps -> faster), clamped sensibly."""
+        scale = max(0.1, min(self.speed_scale, 8.0))
+        return max(2, int(math.ceil(n / scale)))
 
     def is_holding_something(self) -> int:
         """Return the handle of the shape currently attached to the
@@ -116,7 +144,9 @@ class Robot:
         dist = math.sqrt(dx * dx + dy * dy + dz * dz)
         if dist < 1e-5:
             return
-        # number of steps so that distance/step <= speed*dt
+        # number of steps so that distance/step <= speed*dt, then sped up /
+        # slowed down by the global speed multiplier.
+        speed = max(0.01, speed * self.speed_scale)
         n = max(2, int(math.ceil(dist / (speed * STEP_DT_S))))
         for i in range(1, n + 1):
             t = i / n
@@ -160,8 +190,8 @@ class Robot:
                        max(TRANSIT_MIN_RADIUS, r0, r1))
         arc_len = abs(da) * r_travel
         # one waypoint per ~4 deg of sweep or ~15 mm of arc length, whichever is finer
-        n = max(8, int(math.ceil(max(abs(da) / math.radians(4),
-                                     arc_len / 0.015))))
+        n = self._scaled(max(8, int(math.ceil(max(abs(da) / math.radians(4),
+                                                   arc_len / 0.015)))))
         for i in range(1, n + 1):
             t = i / n
             a = a0 + da * t
@@ -204,7 +234,7 @@ class Robot:
                 break
         # always lift back to HOVER_Z (whether attached or not)
         cur_z = self.get_target_pos()[2]
-        n_lift = max(2, int(math.ceil(abs(HOVER_Z - cur_z) / 0.012)))
+        n_lift = self._scaled(max(2, int(math.ceil(abs(HOVER_Z - cur_z) / 0.012))))
         for i in range(1, n_lift + 1):
             t = i / n_lift
             self.set_target_pos([x, y, cur_z + (HOVER_Z - cur_z) * t])
@@ -236,7 +266,7 @@ class Robot:
         self.step(20)
         released = was_holding and self.is_holding_something() == -1
         # gentle lift so the suction doesn't drag the cube back up
-        n_lift = max(2, int(math.ceil(abs(HOVER_Z - RELEASE_Z) / 0.012)))
+        n_lift = self._scaled(max(2, int(math.ceil(abs(HOVER_Z - RELEASE_Z) / 0.012))))
         for i in range(1, n_lift + 1):
             t = i / n_lift
             self.set_target_pos([x, y, RELEASE_Z + (HOVER_Z - RELEASE_Z) * t])
@@ -244,10 +274,63 @@ class Robot:
         self.settle()
         return released
 
+    def resync(self, radius: float = RESYNC_RADIUS) -> None:
+        """Recover a canonical (elbow-down) arm configuration after a
+        near-full-stretch placement.
+
+        Pulls the wrist straight in along its current bearing to a
+        comfortable mid radius -- a pure radial move with no base rotation,
+        so the elbow un-straightens and leaves the singular boundary. A
+        place out near the reach limit can otherwise leave the IK flipped
+        ("elbow bent backwards"); rotating back from there desyncs the tip
+        and the next pick misses. Doing the radial pull-in first means the
+        later transit starts from a well-conditioned, mid-reach pose, and
+        any already-flipped branch resolves back to canonical here."""
+        cur = self.get_target_pos()
+        bx, by = BASE_XY
+        dx, dy = cur[0] - bx, cur[1] - by
+        r = math.hypot(dx, dy)
+        if r <= radius:
+            return  # already comfortably inside the safe band
+        f = radius / r
+        self.move_to(Pose(bx + dx * f, by + dy * f, HOVER_Z))
+        self.settle()
+
     def go_to_scan_pose(self, scan_xy=(-0.85, 0.05)) -> None:
         """Move to a known pose where the wrist-mounted vision sensor
         sees the cube area from above."""
         self.move_to(Pose(scan_xy[0], scan_xy[1], SCAN_Z))
+
+    # ---------- base-yaw scan (for the link-mounted plane camera) ----------
+
+    def rigid_base_rotate(self, delta_rad: float, settle: int = 10) -> None:
+        """Rotate the whole arm about the base's vertical axis by
+        `delta_rad` from the captured scan-home pose, keeping the arm's
+        shape fixed (a pure joint-1 turn).
+
+        Both the target position AND its orientation are rotated about the
+        base Z axis. Rotating only the position (with the wrist locked
+        "down", as set_target_pos does) makes the IK contort the arm into a
+        different configuration; rotating the orientation too lets the IK
+        solve it as a clean base rotation. That preserves the
+        link3-mounted plane camera's viewing geometry, which the scene only
+        guarantees in this standard configuration."""
+        p0 = self._scan_home_pos
+        bx, by = BASE_XY
+        c, s = math.cos(delta_rad), math.sin(delta_rad)
+        nx = bx + c * (p0[0] - bx) - s * (p0[1] - by)
+        ny = by + s * (p0[0] - bx) + c * (p0[1] - by)
+        qz = [0.0, 0.0, math.sin(delta_rad / 2.0), math.cos(delta_rad / 2.0)]
+        self.sim.setObjectPosition(self.target, -1, [nx, ny, p0[2]])
+        self.sim.setObjectQuaternion(self.target, -1, _quat_mul(qz, self._down_quat))
+        self.step(settle)
+
+    def return_to_scan_home(self) -> None:
+        """Restore the standard idle pose (down-facing wrist) after a
+        base-rotation scan, so picking resumes from a known configuration."""
+        self.sim.setObjectPosition(self.target, -1, list(self._scan_home_pos))
+        self.sim.setObjectQuaternion(self.target, -1, self._down_quat)
+        self.settle()
 
     # ---------- fun ----------
 
